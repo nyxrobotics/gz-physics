@@ -22,6 +22,11 @@
 #include <memory>
 
 #include <dart/constraint/ConstraintSolver.hpp>
+#if __has_include(<dart/constraint/BallJointConstraint.hpp>)
+#include <dart/constraint/BallJointConstraint.hpp>
+#elif __has_include(<dart/constraint/BallJointConstraint.h>)
+#include <dart/constraint/BallJointConstraint.h>
+#endif
 #include <dart/dynamics/BallJoint.hpp>
 #include <dart/dynamics/BoxShape.hpp>
 #include <dart/dynamics/CapsuleShape.hpp>
@@ -573,7 +578,7 @@ Identity SDFFeatures::ConstructSdfModelImpl(
       continue;
     }
 
-    this->ConstructSdfJoint(modelInfo, *sdfJoint, parent, child);
+    this->ConstructSdfJoint(modelIdentity, modelInfo, *sdfJoint, parent, child);
   }
 
   return modelIdentity;
@@ -748,7 +753,7 @@ Identity SDFFeatures::ConstructSdfJoint(
     return this->GenerateInvalidId();
   }
 
-  return ConstructSdfJoint(modelInfo, _sdfJoint, parent, child);
+  return ConstructSdfJoint(_modelID, modelInfo, _sdfJoint, parent, child);
 }
 
 /////////////////////////////////////////////////
@@ -964,6 +969,7 @@ dart::dynamics::BodyNode *SDFFeatures::FindOrConstructLink(
 
 /////////////////////////////////////////////////
 Identity SDFFeatures::ConstructSdfJoint(
+    const Identity &_modelID,
     const ModelInfo &_modelInfo,
     const ::sdf::Joint &_sdfJoint,
     dart::dynamics::BodyNode * const _parent,
@@ -1013,22 +1019,63 @@ Identity SDFFeatures::ConstructSdfJoint(
   {
     auto childsParentJoint = _child->getParentJoint();
     std::string parentName = worldParent? "world" : _parent->getName();
-    if (childsParentJoint->getType() != "FreeJoint")
+    const bool childAlreadyHasParentJoint =
+        childsParentJoint->getType() != "FreeJoint";
+    const bool formsClosedChain = _parent && _parent->descendsFrom(_child);
+
+    if (childAlreadyHasParentJoint || formsClosedChain)
     {
-      ignwarn << "Asked to create a joint between links "
-             << "[" << parentName << "] as parent and ["
-             << _child->getName() << "] as child, but the child link already "
-             << "has a parent joint of type [" << childsParentJoint->getType()
-             << "].\n";
-      // return this->GenerateInvalidId();
-    }
-    else if (_parent && _parent->descendsFrom(_child))
-    {
-      // TODO(MXG): Add support for non-tree graph structures
-      ignwarn << "Asked to create a closed kinematic chain between links "
-             << "[" << parentName << "] and [" << _child->getName()
-             << "], but that is not supported by the dartsim wrapper yet.\n";
-      // return this->GenerateInvalidId();
+      // DART skeletons are trees, so we cannot express a loop closure using
+      // Joint::moveTo without breaking the existing parent-child relation.
+      //
+      // For stability (and to avoid inserting dummy links), we fall back to a
+      // pure constraint-based closure:
+      //  - We add a BallJointConstraint to keep the joint anchor positions
+      //    coincident.
+      //  - We do NOT constrain relative rotation here (your "passive_joint"
+      //    pattern can allow free rotation if desired).
+      //
+      // This matches the user's current request: "ball joint is OK if we only
+      // need to match positions".
+
+#if !__has_include(<dart/constraint/BallJointConstraint.hpp>) && \
+    !__has_include(<dart/constraint/BallJointConstraint.h>)
+      ignwarn << "Loop closure requested for joint [" << _sdfJoint.Name()
+              << "] but DART BallJointConstraint header is not available. "
+              << "Skipping loop-closure constraint.\n";
+      return this->GenerateInvalidId();
+#else
+      const std::size_t worldID = this->GetWorldOfModelImpl(_modelID);
+      if (worldID == INVALID_ENTITY_ID)
+      {
+        ignwarn << "World of model [" << _modelInfo.model->getName()
+                << "] could not be resolved while creating loop closure for "
+                << "joint [" << _sdfJoint.Name() << "]. Skipping.\n";
+        return this->GenerateInvalidId();
+      }
+
+      auto world = this->worlds.at(worldID);
+      auto *solver = world->getConstraintSolver();
+
+      const Eigen::Isometry3d T_joint =
+          _child->getWorldTransform() * ResolveSdfPose(_sdfJoint.SemanticPose());
+      const Eigen::Vector3d anchorWorld = T_joint.translation();
+
+      auto c = std::make_shared<dart::constraint::BallJointConstraint>(
+          _parent, _child, anchorWorld);
+      solver->addConstraint(
+          std::static_pointer_cast<dart::constraint::ConstraintBase>(c));
+      this->loopClosureConstraints_.push_back(
+          std::static_pointer_cast<dart::constraint::ConstraintBase>(c));
+
+      ignwarn << "Created loop-closure constraint (BallJointConstraint) for "
+              << "joint [" << _sdfJoint.Name() << "] between links ["
+              << parentName << "] and [" << _child->getName() << "].\n";
+
+      // We do not create a Skeleton joint for loop closure, so return an
+      // invalid identity to indicate that no dartsim Joint entity was created.
+      return this->GenerateInvalidId();
+#endif
     }
   }
 

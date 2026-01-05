@@ -19,6 +19,9 @@
 #define GZ_PHYSICS_DARTSIM_SRC_SDFFEATURES_HH_
 
 #include <string>
+#include <memory>
+#include <vector>
+#include <unordered_set>
 
 #include <gz/physics/sdf/ConstructCollision.hh>
 #include <gz/physics/sdf/ConstructJoint.hh>
@@ -32,6 +35,12 @@
 
 #include "Base.hh"
 #include "EntityManagementFeatures.hh"
+
+namespace dart {
+namespace constraint {
+class ConstraintBase;
+}
+}
 
 namespace ignition {
 namespace physics {
@@ -92,10 +101,19 @@ class SDFFeatures :
   /// assumed to be world
   /// \param[in] _child Pointer to child link. If nullptr, the child is assumed
   /// to be world
-  private: Identity ConstructSdfJoint(const ModelInfo &_modelInfo,
+  private: Identity ConstructSdfJoint(
+      const Identity &_modelID,
+      const ModelInfo &_modelInfo,
       const ::sdf::Joint &_sdfJoint,
       dart::dynamics::BodyNode * const _parent,
       dart::dynamics::BodyNode * const _child);
+
+  /// \brief Keep a strong reference to loop-closure constraints. DART's
+  /// ConstraintSolver also stores these, but holding them here makes lifetime
+  /// explicit and avoids accidental early destruction if solver ownership
+  /// changes.
+  private: std::vector<std::shared_ptr<dart::constraint::ConstraintBase>>
+      loopClosureConstraints_;
 
   private: Eigen::Isometry3d ResolveSdfLinkReferenceFrame(
       const std::string &_frame,
