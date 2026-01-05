@@ -1015,20 +1015,20 @@ Identity SDFFeatures::ConstructSdfJoint(
     std::string parentName = worldParent? "world" : _parent->getName();
     if (childsParentJoint->getType() != "FreeJoint")
     {
-      ignerr << "Asked to create a joint between links "
+      ignwarn << "Asked to create a joint between links "
              << "[" << parentName << "] as parent and ["
              << _child->getName() << "] as child, but the child link already "
              << "has a parent joint of type [" << childsParentJoint->getType()
              << "].\n";
-      return this->GenerateInvalidId();
+      // return this->GenerateInvalidId();
     }
     else if (_parent && _parent->descendsFrom(_child))
     {
       // TODO(MXG): Add support for non-tree graph structures
-      ignerr << "Asked to create a closed kinematic chain between links "
+      ignwarn << "Asked to create a closed kinematic chain between links "
              << "[" << parentName << "] and [" << _child->getName()
              << "], but that is not supported by the dartsim wrapper yet.\n";
-      return this->GenerateInvalidId();
+      // return this->GenerateInvalidId();
     }
   }
 
