@@ -73,6 +73,97 @@ void SimulationFeatures::WorldForwardStep(
     }
   }
 
+  // --- loop-closure spring-damper forces (translation only, body-origin based) ---
+  // put this immediately before: world->step();
+  auto *sdf =
+      dynamic_cast<ignition::physics::dartsim::SDFFeatures *>(this);
+
+  if (sdf)
+  {
+    const auto &springs = sdf->LoopClosureSprings();
+    const double dt = world->getTimeStep();
+
+    for (const auto &spring : springs)
+    {
+      if (!spring.parent || !spring.child)
+        continue;
+
+      const double cfm = std::max(1e-12, spring.cfm);
+      const double erp = std::clamp(spring.erp, 0.0, 1.0);
+
+      // ode erp/cfm -> spring-damper
+      const double stiffness = 400;//(dt > 0.0) ? (erp / (cfm * dt)) : 0.0;
+      const double damping = 1;//(1.0 - erp) / cfm;
+
+      // world transforms of body origins
+      const Eigen::Isometry3d parent_tf =
+          spring.parent->getWorldTransform();
+      const Eigen::Isometry3d child_tf =
+          spring.child->getWorldTransform();
+
+      // body origins in world
+      const Eigen::Vector3d parent_origin_world =
+          parent_tf.translation();
+      const Eigen::Vector3d child_origin_world =
+          child_tf.translation();
+
+      // anchor points in world
+      const Eigen::Vector3d parent_anchor_pos_world =
+          parent_tf * spring.parent_anchor_local;
+      const Eigen::Vector3d child_anchor_pos_world =
+          child_tf * spring.child_anchor_local;
+
+      // offsets from body origin (world)
+      const Eigen::Vector3d parent_offset =
+          parent_anchor_pos_world - parent_origin_world;
+      const Eigen::Vector3d child_offset =
+          child_anchor_pos_world - child_origin_world;
+
+      // point velocities:
+      // v = v_origin + w x r
+      const Eigen::Vector3d parent_anchor_vel_world =
+          spring.parent->getLinearVelocity() +
+          spring.parent->getAngularVelocity().cross(parent_offset);
+
+      const Eigen::Vector3d child_anchor_vel_world =
+          spring.child->getLinearVelocity() +
+          spring.child->getAngularVelocity().cross(child_offset);
+
+      // position error
+      const Eigen::Vector3d error =
+          child_anchor_pos_world - parent_anchor_pos_world;
+
+      const double length = error.norm();
+      if (length < 1e-9)
+        continue;
+
+      const Eigen::Vector3d direction =
+          error / length;
+
+      // relative velocity along the constraint line only
+      const double rel_vel_along =
+          (child_anchor_vel_world - parent_anchor_vel_world).dot(direction);
+
+      // force strictly collinear with (pC - pP)
+      const Eigen::Vector3d spring_force =
+          -stiffness * error;
+      const Eigen::Vector3d damper_force =
+          -damping * rel_vel_along * direction;
+
+      const Eigen::Vector3d force =
+          spring_force + damper_force;
+
+      // apply equal and opposite forces at anchor points
+      // offset is from body origin, world frame
+      spring.child->addExtForce(
+          force, child_offset, false, false);
+
+      spring.parent->addExtForce(
+          -force, parent_offset, false, false);
+    }
+  }
+  // --- end loop-closure forces ---
+
   // TODO(MXG): Parse input
   world->step();
   this->Write(_h.Get<ChangedWorldPoses>());

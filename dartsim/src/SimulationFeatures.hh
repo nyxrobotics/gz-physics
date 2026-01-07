@@ -38,6 +38,7 @@
 #include <ignition/physics/SpecifyData.hh>
 
 #include "Base.hh"
+#include "SDFFeatures.hh"
 
 namespace dart
 {

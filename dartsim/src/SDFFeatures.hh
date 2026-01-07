@@ -19,6 +19,9 @@
 #define GZ_PHYSICS_DARTSIM_SRC_SDFFEATURES_HH_
 
 #include <string>
+#include <memory>
+#include <vector>
+#include <unordered_set>
 
 #include <gz/physics/sdf/ConstructCollision.hh>
 #include <gz/physics/sdf/ConstructJoint.hh>
@@ -32,6 +35,12 @@
 
 #include "Base.hh"
 #include "EntityManagementFeatures.hh"
+
+namespace dart {
+namespace constraint {
+class ConstraintBase;
+}
+}
 
 namespace ignition {
 namespace physics {
@@ -51,6 +60,24 @@ class SDFFeatures :
     public virtual EntityManagementFeatures,
     public virtual Implements3d<SDFFeatureList>
 {
+  public: struct LoopClosureLinearSpring
+  {
+    dart::dynamics::BodyNode *parent{nullptr};
+    dart::dynamics::BodyNode *child{nullptr};
+
+    // Anchor points expressed in each link's local frame.
+    Eigen::Vector3d parent_anchor_local{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d child_anchor_local{Eigen::Vector3d::Zero()};
+
+    // ODE-style compliance parameters. These are common defaults in Gazebo
+    // models that emulate "passive joints".
+    double erp{0.8};
+    double cfm{1e-7};
+  };
+
+  /// \brief Access loop-closure springs created while loading SDF.
+  public: const std::vector<LoopClosureLinearSpring> &LoopClosureSprings() const;
+
   public: Identity ConstructSdfWorld(
       const Identity &/*_engine*/,
       const ::sdf::World &_sdfWorld) override;
@@ -92,10 +119,16 @@ class SDFFeatures :
   /// assumed to be world
   /// \param[in] _child Pointer to child link. If nullptr, the child is assumed
   /// to be world
-  private: Identity ConstructSdfJoint(const ModelInfo &_modelInfo,
+  private: Identity ConstructSdfJoint(
+      const Identity &_modelID,
+      const ModelInfo &_modelInfo,
       const ::sdf::Joint &_sdfJoint,
       dart::dynamics::BodyNode * const _parent,
       dart::dynamics::BodyNode * const _child);
+
+  /// \brief Soft loop-closure elements implemented as external spring-damper
+  /// forces applied each simulation step (translation only).
+  private: std::vector<LoopClosureLinearSpring> loopClosureSprings_;
 
   private: Eigen::Isometry3d ResolveSdfLinkReferenceFrame(
       const std::string &_frame,

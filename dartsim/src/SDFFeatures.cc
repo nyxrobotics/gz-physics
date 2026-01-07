@@ -22,6 +22,11 @@
 #include <memory>
 
 #include <dart/constraint/ConstraintSolver.hpp>
+#if __has_include(<dart/constraint/BallJointConstraint.hpp>)
+#include <dart/constraint/BallJointConstraint.hpp>
+#elif __has_include(<dart/constraint/BallJointConstraint.h>)
+#include <dart/constraint/BallJointConstraint.h>
+#endif
 #include <dart/dynamics/BallJoint.hpp>
 #include <dart/dynamics/BoxShape.hpp>
 #include <dart/dynamics/CapsuleShape.hpp>
@@ -68,6 +73,12 @@
 namespace ignition {
 namespace physics {
 namespace dartsim {
+
+const std::vector<SDFFeatures::LoopClosureLinearSpring> &
+SDFFeatures::LoopClosureSprings() const
+{
+  return this->loopClosureSprings_;
+}
 
 namespace {
 /////////////////////////////////////////////////
@@ -154,7 +165,7 @@ static Eigen::Isometry3d GetParentModelFrame(
 static Eigen::Vector3d ConvertJointAxis(
     const ::sdf::JointAxis *_sdfAxis,
     const ModelInfo &_modelInfo,
-    const Eigen::Isometry3d &_T_joint)
+    const Eigen::Isometry3d &_joint_tf)
 {
   math::Vector3d resolvedAxis;
   ::sdf::Errors errors = _sdfAxis->ResolveXyz(resolvedAxis);
@@ -171,7 +182,7 @@ static Eigen::Vector3d ConvertJointAxis(
 
   if (_sdfAxis->XyzExpressedIn() == "__model__")
   {
-    const Eigen::Quaterniond O_R_J{_T_joint.rotation()};
+    const Eigen::Quaterniond O_R_J{_joint_tf.rotation()};
     const Eigen::Quaterniond O_R_M{GetParentModelFrame(_modelInfo).rotation()};
     const Eigen::Quaterniond J_R_M = O_R_J.inverse() * O_R_M;
     return J_R_M * axis;
@@ -199,7 +210,7 @@ static JointType *ConstructSingleAxisJoint(
     const ::sdf::Joint &_sdfJoint,
     dart::dynamics::BodyNode * const _parent,
     dart::dynamics::BodyNode * const _child,
-    const Eigen::Isometry3d &_T_joint)
+    const Eigen::Isometry3d &_joint_tf)
 {
   typename JointType::Properties properties;
 
@@ -208,7 +219,7 @@ static JointType *ConstructSingleAxisJoint(
   // use the default properties if sdfAxis is not set
   if (sdfAxis)
   {
-    properties.mAxis = ConvertJointAxis(sdfAxis, _modelInfo, _T_joint);
+    properties.mAxis = ConvertJointAxis(sdfAxis, _modelInfo, _joint_tf);
     CopyStandardJointAxisProperties(0, properties, sdfAxis);
   }
 
@@ -221,7 +232,7 @@ static dart::dynamics::UniversalJoint *ConstructUniversalJoint(
     const ::sdf::Joint &_sdfJoint,
     dart::dynamics::BodyNode * const _parent,
     dart::dynamics::BodyNode * const _child,
-    const Eigen::Isometry3d &_T_joint)
+    const Eigen::Isometry3d &_joint_tf)
 {
   dart::dynamics::UniversalJoint::Properties properties;
 
@@ -231,7 +242,7 @@ static dart::dynamics::UniversalJoint *ConstructUniversalJoint(
     // use the default properties if sdfAxis is not set
     if (sdfAxis)
     {
-      properties.mAxis[index] = ConvertJointAxis(sdfAxis, _modelInfo, _T_joint);
+      properties.mAxis[index] = ConvertJointAxis(sdfAxis, _modelInfo, _joint_tf);
       CopyStandardJointAxisProperties(index, properties, sdfAxis);
     }
   }
@@ -573,7 +584,7 @@ Identity SDFFeatures::ConstructSdfModelImpl(
       continue;
     }
 
-    this->ConstructSdfJoint(modelInfo, *sdfJoint, parent, child);
+    this->ConstructSdfJoint(modelIdentity, modelInfo, *sdfJoint, parent, child);
   }
 
   return modelIdentity;
@@ -748,7 +759,7 @@ Identity SDFFeatures::ConstructSdfJoint(
     return this->GenerateInvalidId();
   }
 
-  return ConstructSdfJoint(modelInfo, _sdfJoint, parent, child);
+  return ConstructSdfJoint(_modelID, modelInfo, _sdfJoint, parent, child);
 }
 
 /////////////////////////////////////////////////
@@ -964,6 +975,7 @@ dart::dynamics::BodyNode *SDFFeatures::FindOrConstructLink(
 
 /////////////////////////////////////////////////
 Identity SDFFeatures::ConstructSdfJoint(
+    const Identity &_modelID,
     const ModelInfo &_modelInfo,
     const ::sdf::Joint &_sdfJoint,
     dart::dynamics::BodyNode * const _parent,
@@ -1013,22 +1025,76 @@ Identity SDFFeatures::ConstructSdfJoint(
   {
     auto childsParentJoint = _child->getParentJoint();
     std::string parentName = worldParent? "world" : _parent->getName();
-    if (childsParentJoint->getType() != "FreeJoint")
+    const bool childAlreadyHasParentJoint =
+        childsParentJoint->getType() != "FreeJoint";
+    const bool formsClosedChain = _parent && _parent->descendsFrom(_child);
+
+    if (childAlreadyHasParentJoint || formsClosedChain)
     {
-      ignwarn << "Asked to create a joint between links "
-             << "[" << parentName << "] as parent and ["
-             << _child->getName() << "] as child, but the child link already "
-             << "has a parent joint of type [" << childsParentJoint->getType()
-             << "].\n";
-      // return this->GenerateInvalidId();
-    }
-    else if (_parent && _parent->descendsFrom(_child))
-    {
-      // TODO(MXG): Add support for non-tree graph structures
-      ignwarn << "Asked to create a closed kinematic chain between links "
-             << "[" << parentName << "] and [" << _child->getName()
-             << "], but that is not supported by the dartsim wrapper yet.\n";
-      // return this->GenerateInvalidId();
+      // DART skeletons are trees, so we cannot express a loop closure as a
+      // normal Skeleton joint.
+      //
+      // Instead of a hard positional constraint (which can block realistic
+      // force transmission), we register a *linear spring-damper* that only
+      // enforces translational coincidence of the two joint anchor points.
+      //
+      // The force is applied at each link's anchor point every simulation step
+      // in SimulationFeatures::WorldForwardStep.
+
+      const Eigen::Isometry3d joint_tf =
+          _child->getWorldTransform() * ResolveSdfPose(_sdfJoint.SemanticPose());
+      const Eigen::Vector3d anchor_world = joint_tf.translation();
+
+      LoopClosureLinearSpring spring;
+      spring.parent = _parent;
+      spring.child = _child;
+      spring.parent_anchor_local =
+          _parent->getWorldTransform().inverse() * anchor_world;
+      spring.child_anchor_local =
+          _child->getWorldTransform().inverse() * anchor_world;
+
+      // Best-effort parse ODE ERP/CFM from <joint><physics><ode>.
+      if (auto elem = _sdfJoint.Element())
+      {
+        if (elem->HasElement("physics"))
+        {
+          auto phys = elem->GetElement("physics");
+          if (phys && phys->HasElement("ode"))
+          {
+            auto ode = phys->GetElement("ode");
+            if (ode)
+            {
+              if (ode->HasElement("cfm"))
+                spring.cfm = ode->Get<double>("cfm", spring.cfm).first;
+              if (ode->HasElement("erp"))
+                spring.erp = ode->Get<double>("erp", spring.erp).first;
+
+              // Also allow <limit><cfm/erp> if present.
+              if (ode->HasElement("limit"))
+              {
+                auto lim = ode->GetElement("limit");
+                if (lim)
+                {
+                  if (lim->HasElement("cfm"))
+                    spring.cfm = lim->Get<double>("cfm", spring.cfm).first;
+                  if (lim->HasElement("erp"))
+                    spring.erp = lim->Get<double>("erp", spring.erp).first;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      this->loopClosureSprings_.push_back(spring);
+
+      ignwarn << "Registered loop-closure spring (translation-only) for joint ["
+              << _sdfJoint.Name() << "] between links [" << parentName
+              << "] and [" << _child->getName() << "] (erp=" << spring.erp
+              << ", cfm=" << spring.cfm << ").\n";
+
+      // No Skeleton joint is created for the loop closure.
+      return this->GenerateInvalidId();
     }
   }
 
@@ -1037,7 +1103,7 @@ Identity SDFFeatures::ConstructSdfJoint(
       _parent ? _parent->getWorldTransform() : Eigen::Isometry3d::Identity();
   const Eigen::Isometry3d T_child = _child->getWorldTransform();
 
-  const Eigen::Isometry3d T_joint =
+  const Eigen::Isometry3d joint_tf =
       _child->getWorldTransform() * ResolveSdfPose(_sdfJoint.SemanticPose());
 
   const ::sdf::JointType type = _sdfJoint.Type();
@@ -1060,12 +1126,12 @@ Identity SDFFeatures::ConstructSdfJoint(
   else if (::sdf::JointType::PRISMATIC == type)
   {
     joint = ConstructSingleAxisJoint<dart::dynamics::PrismaticJoint>(
-          _modelInfo, _sdfJoint, _parent, _child, T_joint);
+          _modelInfo, _sdfJoint, _parent, _child, joint_tf);
   }
   else if (::sdf::JointType::REVOLUTE == type)
   {
     joint = ConstructSingleAxisJoint<dart::dynamics::RevoluteJoint>(
-          _modelInfo, _sdfJoint, _parent, _child, T_joint);
+          _modelInfo, _sdfJoint, _parent, _child, joint_tf);
   }
   // TODO(MXG): Consider adding dartsim support for a REVOLUTE2 joint type.
   // Alternatively, support the REVOLUTE2 joint type by wrapping two
@@ -1073,7 +1139,7 @@ Identity SDFFeatures::ConstructSdfJoint(
   else if (::sdf::JointType::SCREW == type)
   {
     auto *screw = ConstructSingleAxisJoint<dart::dynamics::ScrewJoint>(
-          _modelInfo, _sdfJoint, _parent, _child, T_joint);
+          _modelInfo, _sdfJoint, _parent, _child, joint_tf);
 
     screw->setPitch(InvertThreadPitch(_sdfJoint.ThreadPitch()));
     joint = screw;
@@ -1081,7 +1147,7 @@ Identity SDFFeatures::ConstructSdfJoint(
   else if (::sdf::JointType::UNIVERSAL == type)
   {
     joint = ConstructUniversalJoint(
-          _modelInfo, _sdfJoint, _parent, _child, T_joint);
+          _modelInfo, _sdfJoint, _parent, _child, joint_tf);
   }
   else
   {
@@ -1101,8 +1167,8 @@ Identity SDFFeatures::ConstructSdfJoint(
 
   joint->setName(_sdfJoint.Name());
 
-  const Eigen::Isometry3d child_T_postjoint = T_child.inverse() * T_joint;
-  const Eigen::Isometry3d parent_T_prejoint_init = T_parent.inverse() * T_joint;
+  const Eigen::Isometry3d child_T_postjoint = T_child.inverse() * joint_tf;
+  const Eigen::Isometry3d parent_T_prejoint_init = T_parent.inverse() * joint_tf;
   joint->setTransformFromParentBodyNode(parent_T_prejoint_init);
   joint->setTransformFromChildBodyNode(child_T_postjoint);
 
