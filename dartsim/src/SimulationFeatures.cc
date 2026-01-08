@@ -74,53 +74,47 @@ void SimulationFeatures::WorldForwardStep(
   }
 
   // --- loop-closure spring-damper forces (translation only, body-origin based) ---
-  // put this immediately before: world->step();
-  auto *sdf =
-      dynamic_cast<ignition::physics::dartsim::SDFFeatures *>(this);
-
+  // The engine implementation uses multiple inheritance over Base, so we can
+  // safely dynamic_cast through the common Base subobject.
+  auto *sdf = dynamic_cast<ignition::physics::dartsim::SDFFeatures *>(
+      static_cast<ignition::physics::dartsim::Base *>(this));
   if (sdf)
   {
-    const auto &springs = sdf->LoopClosureSprings();
+    auto &springs = sdf->loop_closure_springs();
     const double dt = world->getTimeStep();
+    const double dt_clamped = std::clamp(dt, 0.0, 0.02);
 
-    for (const auto &spring : springs)
+    constexpr double eps = 1e-6;
+
+    for (auto &spring : springs)
     {
-      if (!spring.parent || !spring.child)
+      if (!spring.parent || !spring.child || dt_clamped < eps)
         continue;
 
-      const double cfm = std::max(1e-12, spring.cfm);
-      const double erp = std::clamp(spring.erp, 0.0, 1.0);
+      // gains
+      const double kp = 100.0;
+      const double kd = 2.0;
+      const double ki = 1000.0;
 
-      // ode erp/cfm -> spring-damper
-      const double stiffness = 400;//(dt > 0.0) ? (erp / (cfm * dt)) : 0.0;
-      const double damping = 1;//(1.0 - erp) / cfm;
+      // anti-windup (vector norm clamp)
+      const double i_limit = 0.01;
 
-      // world transforms of body origins
-      const Eigen::Isometry3d parent_tf =
-          spring.parent->getWorldTransform();
-      const Eigen::Isometry3d child_tf =
-          spring.child->getWorldTransform();
+      const Eigen::Isometry3d parent_tf = spring.parent->getWorldTransform();
+      const Eigen::Isometry3d child_tf  = spring.child->getWorldTransform();
 
-      // body origins in world
-      const Eigen::Vector3d parent_origin_world =
-          parent_tf.translation();
-      const Eigen::Vector3d child_origin_world =
-          child_tf.translation();
+      const Eigen::Vector3d parent_origin_world = parent_tf.translation();
+      const Eigen::Vector3d child_origin_world  = child_tf.translation();
 
-      // anchor points in world
       const Eigen::Vector3d parent_anchor_pos_world =
           parent_tf * spring.parent_anchor_local;
       const Eigen::Vector3d child_anchor_pos_world =
           child_tf * spring.child_anchor_local;
 
-      // offsets from body origin (world)
       const Eigen::Vector3d parent_offset =
           parent_anchor_pos_world - parent_origin_world;
       const Eigen::Vector3d child_offset =
           child_anchor_pos_world - child_origin_world;
 
-      // point velocities:
-      // v = v_origin + w x r
       const Eigen::Vector3d parent_anchor_vel_world =
           spring.parent->getLinearVelocity() +
           spring.parent->getAngularVelocity().cross(parent_offset);
@@ -129,37 +123,29 @@ void SimulationFeatures::WorldForwardStep(
           spring.child->getLinearVelocity() +
           spring.child->getAngularVelocity().cross(child_offset);
 
-      // position error
       const Eigen::Vector3d error =
           child_anchor_pos_world - parent_anchor_pos_world;
 
-      const double length = error.norm();
-      if (length < 1e-9)
-        continue;
+      const Eigen::Vector3d rel_vel =
+          child_anchor_vel_world - parent_anchor_vel_world;
 
-      const Eigen::Vector3d direction =
-          error / length;
+      // --- I term: always integrate full 3-vector error (continuous across eps)
+      spring.integral_error += dt_clamped * error;
 
-      // relative velocity along the constraint line only
-      const double rel_vel_along =
-          (child_anchor_vel_world - parent_anchor_vel_world).dot(direction);
+      // vector anti-windup: clamp by norm
+      const double i_norm = spring.integral_error.norm();
+      if (i_norm > i_limit && i_limit > 1e-6)
+        spring.integral_error = (i_limit / i_norm) * spring.integral_error;
 
-      // force strictly collinear with (pC - pP)
-      const Eigen::Vector3d spring_force =
-          -stiffness * error;
-      const Eigen::Vector3d damper_force =
-          -damping * rel_vel_along * direction;
-
-      const Eigen::Vector3d force =
-          spring_force + damper_force;
-
-      // apply equal and opposite forces at anchor points
-      // offset is from body origin, world frame
-      spring.child->addExtForce(
-          force, child_offset, false, false);
-
-      spring.parent->addExtForce(
-          -force, parent_offset, false, false);
+      Eigen::Vector3d p_force;
+      Eigen::Vector3d d_force;
+      Eigen::Vector3d i_force;
+      p_force = -kp * error;
+      d_force = -kd * rel_vel;
+      i_force = -ki * spring.integral_error;
+      const Eigen::Vector3d force = p_force + d_force + i_force;
+      spring.child->addExtForce(force,  child_offset,  false, false);
+      spring.parent->addExtForce(-force, parent_offset, false, false);
     }
   }
   // --- end loop-closure forces ---

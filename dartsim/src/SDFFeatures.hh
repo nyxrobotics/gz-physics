@@ -21,7 +21,6 @@
 #include <string>
 #include <memory>
 #include <vector>
-#include <unordered_set>
 
 #include <gz/physics/sdf/ConstructCollision.hh>
 #include <gz/physics/sdf/ConstructJoint.hh>
@@ -60,7 +59,10 @@ class SDFFeatures :
     public virtual EntityManagementFeatures,
     public virtual Implements3d<SDFFeatureList>
 {
-  public: struct LoopClosureLinearSpring
+  // A soft loop-closure constraint that only enforces translational
+  // coincidence of the two anchor points. Forces are applied at the anchor
+  // points each simulation step.
+  public: struct loop_closure_linear_spring
   {
     dart::dynamics::BodyNode *parent{nullptr};
     dart::dynamics::BodyNode *child{nullptr};
@@ -69,14 +71,16 @@ class SDFFeatures :
     Eigen::Vector3d parent_anchor_local{Eigen::Vector3d::Zero()};
     Eigen::Vector3d child_anchor_local{Eigen::Vector3d::Zero()};
 
-    // ODE-style compliance parameters. These are common defaults in Gazebo
-    // models that emulate "passive joints".
+    // ODE-style compliance parameters (best-effort parsed from SDF).
     double erp{0.8};
     double cfm{1e-7};
+
+    // PID state (world-frame).
+    Eigen::Vector3d integral_error{Eigen::Vector3d::Zero()};
   };
 
-  /// \brief Access loop-closure springs created while loading SDF.
-  public: const std::vector<LoopClosureLinearSpring> &LoopClosureSprings() const;
+  public: std::vector<loop_closure_linear_spring> &loop_closure_springs();
+  public: const std::vector<loop_closure_linear_spring> &loop_closure_springs() const;
 
   public: Identity ConstructSdfWorld(
       const Identity &/*_engine*/,
@@ -98,6 +102,7 @@ class SDFFeatures :
       const Identity &_modelID,
       const ::sdf::Joint &_sdfJoint) override;
 
+  
   public: Identity ConstructSdfCollision(
       const Identity &_linkID,
       const ::sdf::Collision &_collision) override;
@@ -126,9 +131,14 @@ class SDFFeatures :
       dart::dynamics::BodyNode * const _parent,
       dart::dynamics::BodyNode * const _child);
 
-  /// \brief Soft loop-closure elements implemented as external spring-damper
-  /// forces applied each simulation step (translation only).
-  private: std::vector<LoopClosureLinearSpring> loopClosureSprings_;
+  /// \brief Keep a strong reference to loop-closure constraints. DART's
+  /// ConstraintSolver also stores these, but holding them here makes lifetime
+  /// explicit and avoids accidental early destruction if solver ownership
+  /// changes.
+  private: std::vector<std::shared_ptr<dart::constraint::ConstraintBase>>
+      loopClosureConstraints_;
+
+  private: std::vector<loop_closure_linear_spring> loop_closure_springs_;
 
   private: Eigen::Isometry3d ResolveSdfLinkReferenceFrame(
       const std::string &_frame,
